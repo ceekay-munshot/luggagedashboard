@@ -90,13 +90,37 @@ const ALLOWED_SCRAPE_URLS = new Set(Object.values(LISTING_PAGES).flat());
 
 // Raw call to Firecrawl. Returns the fetch Response (not parsed) so the
 // /api/scrape proxy can stream the body straight through with ~zero CPU.
-function firecrawlRequest(url, key) {
-  return fetch('https://api.firecrawl.dev/v1/scrape', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
-    body: JSON.stringify({ url, formats: ['markdown'], onlyMainContent: false }),
-    signal: AbortSignal.timeout(60000),
-  });
+//
+// Amazon.in often makes Firecrawl fail with a quick HTTP 500 (measured Dec 2026:
+// 7 of 10 Amazon pages failed on the first try, all succeeded within 3 tries).
+// So transient failures (5xx / 408 / 429 / network error) are retried up to
+// FIRECRAWL_ATTEMPTS times with a short pause. A timeout is not retried (it
+// already took a minute), and auth/credit errors (401/402/403) never are.
+const FIRECRAWL_ATTEMPTS = 3;
+const RETRYABLE_STATUS = new Set([408, 429, 500, 502, 503, 504]);
+async function firecrawlRequest(url, key) {
+  let lastErr;
+  for (let attempt = 1; attempt <= FIRECRAWL_ATTEMPTS; attempt++) {
+    let res;
+    try {
+      res = await fetch('https://api.firecrawl.dev/v1/scrape', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
+        body: JSON.stringify({ url, formats: ['markdown'], onlyMainContent: false }),
+        signal: AbortSignal.timeout(60000),
+      });
+    } catch (e) {
+      if (e && e.name === 'TimeoutError') throw e;
+      lastErr = e;
+      if (attempt < FIRECRAWL_ATTEMPTS) { await new Promise(r => setTimeout(r, 1500 * attempt)); continue; }
+      throw e;
+    }
+    if (res.ok || !RETRYABLE_STATUS.has(res.status) || attempt === FIRECRAWL_ATTEMPTS) return res;
+    try { await res.body?.cancel(); } catch (e) {}
+    console.log('firecrawl: HTTP', res.status, 'attempt', attempt, '— retrying', url);
+    await new Promise(r => setTimeout(r, (res.status === 429 ? 4000 : 1500) * attempt));
+  }
+  throw lastErr || new Error('Firecrawl request failed');
 }
 
 // Turn a Firecrawl HTTP failure into a short code + a plain-English message.
