@@ -103,6 +103,13 @@ const ALLOWED_SCRAPE_URLS = new Set(Object.values(LISTING_PAGES).flat());
 // capped to the time remaining.
 const FIRECRAWL_ATTEMPTS  = 3;
 const FIRECRAWL_BUDGET_MS = 135000;
+
+// Firecrawl API v2. (v1 was shut down on 10 Dec 2026 15:00 UTC and now answers
+// every request with HTTP 410 — see docs.firecrawl.dev/migrate-to-v2.)
+const FIRECRAWL_API = 'https://api.firecrawl.dev/v2';
+// v2 serves pages from its cache for up to 2 days by default. Prices change daily,
+// so accept a cached copy only if it is less than 1 hour old.
+const FIRECRAWL_MAX_AGE_MS = 60 * 60 * 1000;
 const RETRYABLE_STATUS = new Set([408, 429, 500, 502, 503, 504]);
 async function firecrawlRequest(url, key) {
   const deadline = Date.now() + FIRECRAWL_BUDGET_MS;
@@ -110,11 +117,13 @@ async function firecrawlRequest(url, key) {
   for (let attempt = 1; attempt <= FIRECRAWL_ATTEMPTS; attempt++) {
     let res = null;
     try {
-      res = await fetch('https://api.firecrawl.dev/v1/scrape', {
+      res = await fetch(FIRECRAWL_API + '/scrape', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
-        body: JSON.stringify({ url, formats: ['markdown'], onlyMainContent: false }),
-        signal: AbortSignal.timeout(Math.max(1000, Math.min(60000, deadline - Date.now()))),
+        body: JSON.stringify({ url, formats: ['markdown'], onlyMainContent: false,
+                               maxAge: FIRECRAWL_MAX_AGE_MS, timeout: 60000 }),
+        // A little longer than Firecrawl's own 60 s page timeout, capped to the budget.
+        signal: AbortSignal.timeout(Math.max(1000, Math.min(70000, deadline - Date.now()))),
       });
     } catch (e) {
       if (e && e.name === 'TimeoutError') throw e;
@@ -136,8 +145,12 @@ async function firecrawlRequest(url, key) {
 // Turn a Firecrawl HTTP failure into a short code + a plain-English message.
 // FATAL codes mean "every other page will fail the same way" — stop early.
 function classifyFirecrawlError(status) {
-  if (status === 401 || status === 403) return { code: 'BAD_KEY',    fatal: true,
+  if (status === 401)                   return { code: 'BAD_KEY',    fatal: true,
     message: 'The Firecrawl API key on the server is invalid or has been revoked.' };
+  if (status === 410)                   return { code: 'API_RETIRED', fatal: true,
+    message: 'Firecrawl has switched off the API version this dashboard uses.' };
+  // In v2, 403 also means "this site/page is refused" (e.g. UNSUPPORTED_SITE),
+  // not only a bad key — so treat it as a per-page failure, not a fatal one.
   if (status === 402)                   return { code: 'NO_CREDITS', fatal: true,
     message: 'The Firecrawl account has run out of credits.' };
   if (status === 429)                   return { code: 'RATE_LIMIT', fatal: false,
@@ -568,7 +581,7 @@ async function scrapeAllBrands(key) {
       try { skus = await fetchBrandPrices(brand, company, key); if (skus.length) break; }
       catch (e) {
         // Bad/revoked key or no credits: every brand will fail the same way — stop now.
-        if (/HTTP (401|402|403)\b/.test(e && e.message || '')) { fatal = true; console.log('scrapeAllBrands: stopping —', e.message); break; }
+        if (/HTTP (401|402|410)\b/.test(e && e.message || '')) { fatal = true; console.log('scrapeAllBrands: stopping —', e.message); break; }
         if (attempt === 0) await new Promise(r => setTimeout(r, 2000));
       }
     }
@@ -684,16 +697,18 @@ async function handleStatus(env) {
                 keySecretName: getFirecrawlKeySource(env), keyValid: null, remainingCredits: null };
   if (!key) { out.message = 'No Firecrawl key set. Add a FIRECRAWL_API_KEY secret to this Worker.'; return json(out); }
   try {
-    const res = await fetch('https://api.firecrawl.dev/v1/team/credit-usage', {
+    const res = await fetch(FIRECRAWL_API + '/team/credit-usage', {
       headers: { 'Authorization': 'Bearer ' + key }, signal: AbortSignal.timeout(15000),
     });
     if (res.status === 401 || res.status === 403) {
       out.keyValid = false;
       out.message = 'Firecrawl rejected the key in the ' + out.keySecretName + ' secret (invalid or revoked). Set a new key as the FIRECRAWL_API_KEY secret.';
+    } else if (res.status === 410) {
+      out.message = 'Firecrawl has switched off the API version this Worker calls (' + FIRECRAWL_API + '). The code needs updating to the current Firecrawl API.';
     } else if (res.ok) {
       out.keyValid = true;
       const data = await res.json().catch(() => null);
-      const rc = data && data.data && data.data.remaining_credits;
+      const rc = data && data.data && (data.data.remainingCredits ?? data.data.remaining_credits);
       if (typeof rc === 'number') out.remainingCredits = rc;
       out.message = 'Firecrawl key is working.';
     } else {
