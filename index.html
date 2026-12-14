@@ -49,8 +49,11 @@ input:focus{border-color:#BA7517;box-shadow:0 0 0 3px rgba(186,117,23,.12)}
 // ─────────────────────────────────────────────────────────────────────────────
 // CONFIG
 // ─────────────────────────────────────────────────────────────────────────────
-const FC_KEY = 'fc-203d41c5b1984cdabee2a7564572efea'; // Firecrawl — browser CORS supported
+// Live scraping goes through our own Worker (/api/scrape), which holds the Firecrawl
+// key as a server-side secret. Never put an API key in this file: it is public.
 const TODAY = new Date().toLocaleDateString('en-IN',{day:'numeric',month:'long',year:'numeric'});
+// Escape text before putting it into innerHTML (error messages come from the network).
+function escHtml(v){ return String(v==null?'':v).replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
 const COL = {"VIP Group":"#BA7517","Safari Industries":"#0F6E56","Samsonite Group":"#185FA5","HRX":"#D92B6B","Uppercase":"#6B3FA0","Nasher Miles":"#1A7FA8"};
 const BG  = {"VIP Group":"#FAEEDA","Safari Industries":"#E1F5EE","Samsonite Group":"#E6F1FB","HRX":"#FDEDF4","Uppercase":"#F0EAFB","Nasher Miles":"#E4F4FA"};
@@ -128,6 +131,7 @@ let STATE = {
   curr: null, history: [], insight: '', insightLoading: false,
   running: false, steps: [], lastRefresh: null, view: null,
   fromCache: false,  // true when curr was loaded from a saved snapshot, not a live scrape
+  refreshError: '',  // plain-English reason the last live refresh failed (if it did)
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -193,22 +197,45 @@ const LISTING_PAGES = {
   ],
 };
 
-// ── Firecrawl scrape a single URL → full markdown ──────────────────────────
+// ── Scrape a single URL → full markdown (via our Worker's /api/scrape) ─────
+// The Worker adds the Firecrawl key server-side and returns Firecrawl's JSON.
+// Errors carry .code and .fatal; a fatal error (bad key / no credits / no server)
+// means every other brand would fail the same way, so the refresh stops early.
+function scrapeErr(message, code, fatal) {
+  const e = new Error(message); e.code = code; e.fatal = !!fatal; return e;
+}
 async function firecrawlScrape(url) {
-  const res = await fetch('https://api.firecrawl.dev/v1/scrape', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + FC_KEY },
-    body: JSON.stringify({ url, formats: ['markdown'], onlyMainContent: false }),
-    signal: AbortSignal.timeout(60000),
-  });
-  if (!res.ok) {
-    const txt = await res.text().catch(() => '');
-    throw new Error('Firecrawl scrape HTTP ' + res.status + ': ' + txt.slice(0,120));
+  let res;
+  try {
+    res = await fetch('/api/scrape', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url }),
+      signal: AbortSignal.timeout(75000),
+    });
+  } catch (e) {
+    throw scrapeErr(e && e.name === 'TimeoutError' ? 'Page took too long to load' : 'Network problem — could not reach the server', 'NETWORK', false);
   }
-  const data = await res.json();
-  if (!data.success) throw new Error('Firecrawl scrape error: ' + JSON.stringify(data).slice(0,120));
+  let data = null;
+  try { data = await res.json(); } catch (e) {}
+  if (!data) {
+    // Not JSON → the page isn't being served by our Worker, so there's no scrape API.
+    throw scrapeErr('Live-data server is not available', 'NO_SERVER', true);
+  }
+  if (!res.ok || data.ok === false) {
+    throw scrapeErr(data.error || ('Could not load page (HTTP ' + res.status + ')'), data.code || 'SCRAPE_FAILED', data.fatal);
+  }
+  if (!data.success) throw scrapeErr('Could not read this page', 'SCRAPE_FAILED', false);
   return { markdown: data.data?.markdown || '', url };
 }
+
+// Plain-English explanation for errors that stop the whole refresh.
+const FATAL_HELP = {
+  BAD_KEY:    'The live-price service (Firecrawl) rejected our access key — it is invalid or has been revoked. An admin needs to add a new key on the server.',
+  NO_KEY:     'The live-price service (Firecrawl) key has not been set up on the server yet. An admin needs to add it.',
+  NO_CREDITS: 'The live-price service (Firecrawl) account has run out of credits. An admin needs to top it up.',
+  NO_SERVER:  'The live-data server could not be reached, so prices cannot be refreshed right now.',
+};
 
 // ── Parse SKUs from an AMAZON.IN listing page ──────────────────────────────
 //
@@ -471,9 +498,11 @@ async function fetchBrandPrices(brand, company) {
   let allSkus = [];
   let lastErr = '';
 
+  let fatalErr = null;
   for (const result of settled) {
     if (result.status === 'rejected') {
       lastErr = result.reason?.message || 'scrape failed';
+      if (result.reason?.fatal && !fatalErr) fatalErr = result.reason;
       continue;
     }
     const { markdown, url } = result.value;
@@ -481,6 +510,7 @@ async function fetchBrandPrices(brand, company) {
     const skus = parseSKUsFromPage(markdown, url, brand, company);
     allSkus.push(...skus);
   }
+  if (fatalErr) throw fatalErr;
 
   // De-duplicate across pages by (mrp+selling+name prefix)
   const seen = new Set();
@@ -490,7 +520,7 @@ async function fetchBrandPrices(brand, company) {
     seen.add(k); return true;
   });
 
-  if (allSkus.length === 0) throw new Error(lastErr || 'No valid SKUs parsed from listing pages for ' + brand);
+  if (allSkus.length === 0) throw new Error(lastErr || 'No products found on the listing pages');
   return allSkus;
 }
 
@@ -650,15 +680,19 @@ function navigate(view){ STATE.view=view; window.scrollTo(0,0); render(); }
 async function doRefresh() {
   if (STATE.running) return;
 
+  // Remember what was on screen so a failed refresh can fall back to it.
+  const prev = { curr: STATE.curr, lastRefresh: STATE.lastRefresh, fromCache: STATE.fromCache, insight: STATE.insight };
+
   STATE.running = true;
   STATE.curr = null;
   STATE.fromCache = false;
+  STATE.refreshError = '';
   STATE.view = null;
   STATE.insight = '';
   STATE.steps = BRANDS.map(b=>({brand:b.brand,company:b.company,status:'pending',count:0,error:''}));
   render();
 
-  let allSkus = [];
+  let allSkus = [], fatal = null;
 
   for (let i=0; i<BRANDS.length; i++) {
     const {brand,company} = BRANDS[i];
@@ -669,12 +703,22 @@ async function doRefresh() {
     for (let attempt=0; attempt<2; attempt++) {
       try {
         skus = await fetchBrandPrices(brand, company);
-        if (skus.length < 1) throw new Error('No valid SKUs found for ' + brand);
+        if (skus.length < 1) throw new Error('No products found');
         break;
       } catch(e) {
-        lastErr = e.message.slice(0, 120);
+        lastErr = (e.message || 'Unknown error').slice(0, 120);
+        if (e.fatal) { fatal = e; break; }   // bad key / no credits / no server — don't retry
         if (attempt===0) await new Promise(r=>setTimeout(r,3000));
       }
+    }
+
+    if (fatal) {
+      // Every remaining brand would fail the same way — stop now instead of
+      // grinding through all 10 brands with the same error.
+      STATE.steps[i].status = 'error';
+      STATE.steps[i].error  = 'Stopped — live-price service unavailable';
+      for (let j=i+1; j<BRANDS.length; j++) STATE.steps[j].status = 'skipped';
+      break;
     }
 
     if (skus.length >= 1) {
@@ -689,8 +733,19 @@ async function doRefresh() {
   }
 
   const goodBrands = STATE.steps.filter(s=>s.status==='done').length;
-  if (goodBrands < 1) {
+  if (fatal || goodBrands < 1) {
     STATE.running = false;
+    STATE.refreshError = fatal ? (FATAL_HELP[fatal.code] || fatal.message)
+                               : 'Could not fetch prices for any brand right now. Please try again in a few minutes.';
+    if (fatal) console.warn('Live refresh stopped:', fatal.code, fatal.message);
+    // Fall back to the last data we had, so the dashboard stays usable.
+    if (prev.curr) {
+      STATE.curr        = prev.curr;
+      STATE.lastRefresh = prev.lastRefresh;
+      STATE.fromCache   = true;
+      STATE.insight     = prev.insight;
+      STATE.steps       = [];
+    }
     render();
     return;
   }
@@ -755,7 +810,7 @@ function renderDashboard() {
 
   // ── Fetching progress screen ──
   if (running || (!curr && steps.length>0)) {
-    const total=steps.length, done=steps.filter(s=>s.status==='done').length, failed=steps.filter(s=>s.status==='error').length;
+    const total=steps.length, done=steps.filter(s=>s.status==='done').length, failed=steps.filter(s=>s.status==='error'||s.status==='skipped').length;
     const pct=Math.round((done+failed)/total*100);
     document.getElementById('app').innerHTML = `<div class="fadein" style="max-width:520px;margin:40px auto">
       <div style="text-align:center;margin-bottom:32px">
@@ -772,7 +827,8 @@ function renderDashboard() {
         ${steps.map(s=>{
           const col=s.status==='done'?'#0F6E56':s.status==='error'?'#A32D2D':s.status==='loading'?'#BA7517':'#ccc';
           const statusText = s.status==='done' ? s.count+' SKUs fetched' :
-                             s.status==='error' ? 'Error: '+s.error :
+                             s.status==='error' ? 'Error: '+escHtml(s.error) :
+                             s.status==='skipped' ? 'Skipped' :
                              s.status==='loading' ? '<span class="pulse-dot" style="background:#BA7517"></span>Fetching…' : 'Waiting…';
           return `<div class="step-row">
             <div class="step-dot" style="background:${col};${s.status==='loading'?'box-shadow:0 0 0 3px rgba(186,117,23,.2)':''}"></div>
@@ -782,11 +838,11 @@ function renderDashboard() {
         }).join('')}
       </div>
       ${(()=>{
-        if(!(done+failed===total && done<2)) return '';
-        const firstErr = steps.find(s=>s.status==='error')?.error||'Unknown error';
+        if(running || !(done+failed===total && done<2)) return '';
+        const msg = STATE.refreshError || steps.find(s=>s.status==='error')?.error || 'Unknown error';
         return `<div style="background:#fef2f2;border:1px solid #fca5a5;border-radius:10px;padding:14px 18px;font-size:13px;color:#7f1d1d">
-          <div style="font-weight:700;margin-bottom:6px">⚠ Could not fetch data</div>
-          <div style="font-size:12px;margin-bottom:10px;word-break:break-all">Error: ${firstErr}</div>
+          <div style="font-weight:700;margin-bottom:6px">⚠ Could not fetch live prices</div>
+          <div style="font-size:12px;margin-bottom:10px;line-height:1.5">${escHtml(msg)}</div>
           <div style="text-align:center"><button onclick="doRefresh()" style="background:#BA7517;color:#fff;border:none;padding:9px 22px;font-size:13px;font-weight:600;border-radius:8px;cursor:pointer">↻ Try Again</button></div>
         </div>`;
       })()}
@@ -911,7 +967,11 @@ function renderDashboard() {
     : renderInsight(insight);
 
   document.getElementById('app').innerHTML = `<div class="fadein">
-    ${STATE.fromCache ? `<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:#FFF7E6;border:1px solid #f0d9a8;border-radius:10px;padding:10px 14px;margin-bottom:16px">
+    ${STATE.fromCache && STATE.refreshError ? `<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:#fef2f2;border:1px solid #fca5a5;border-radius:10px;padding:10px 14px;margin-bottom:16px">
+      <span style="font-size:16px">⚠</span>
+      <span style="font-size:12px;color:#7f1d1d;line-height:1.5"><strong>Live refresh didn't work.</strong> ${escHtml(STATE.refreshError)} Showing the <strong>last saved result</strong>${lastRefresh?` from ${lastRefresh.toLocaleString('en-IN',{day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'})}`:''} instead.</span>
+      <button onclick="doRefresh()" style="margin-left:auto;background:#BA7517;color:#fff;border:none;padding:7px 16px;font-size:12px;font-weight:600;border-radius:8px;cursor:pointer;white-space:nowrap">↻ Try Again</button>
+    </div>` : STATE.fromCache ? `<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:#FFF7E6;border:1px solid #f0d9a8;border-radius:10px;padding:10px 14px;margin-bottom:16px">
       <span style="font-size:16px">📁</span>
       <span style="font-size:12px;color:#7a4a00;line-height:1.5">Showing your <strong>last saved result</strong>${lastRefresh?` from ${lastRefresh.toLocaleString('en-IN',{day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'})}`:''} — not a live scrape. Click <strong>Refresh Live Data</strong> for today's prices.</span>
       <button onclick="doRefresh()" style="margin-left:auto;background:#BA7517;color:#fff;border:none;padding:7px 16px;font-size:12px;font-weight:600;border-radius:8px;cursor:pointer;white-space:nowrap">↻ Refresh Live Data</button>

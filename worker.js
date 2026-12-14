@@ -10,13 +10,19 @@
 //   3. scheduled() — a DAILY cron that scrapes all brands server-side and appends a
 //      snapshot by itself, so price/discount history builds automatically with no
 //      one clicking "Refresh". Schedule is set in wrangler.jsonc (triggers.crons).
+//   4. /api/scrape — proxy for the browser's manual "Refresh Live Data". The page
+//      sends only a listing-page URL; the Worker adds the Firecrawl key. This keeps
+//      the key out of the public page source (a key embedded in index.html was
+//      exposed in this public repo and got revoked → "HTTP 401 Invalid token").
+//   5. /api/status — health check: is a Firecrawl key set, and does it work?
 //
 // The scraping library below is ported verbatim from index.html so the daily cron
 // produces exactly the same numbers as a manual refresh.
 //
 // The Firecrawl API key is read from the FIRECRAWL_KEY secret (or FIRECRAWL_API_KEY,
-// whichever is set). It is never hardcoded here. If neither secret is set, the daily
-// cron simply skips (the dashboard still works normally).
+// whichever is set). It is never hardcoded here or in index.html. If neither secret
+// is set, the daily cron skips and manual refresh shows a clear "no key" message
+// (the dashboard still shows the last saved data).
 
 // ─── Scraping library (ported verbatim from index.html) ───
 const BRANDS = [
@@ -78,13 +84,35 @@ const LISTING_PAGES = {
   ],
 };
 
-async function firecrawlScrape(url, key) {
-  const res = await fetch('https://api.firecrawl.dev/v1/scrape', {
+// The only pages the /api/scrape proxy will fetch — so the server-side key can't be
+// used by anyone to scrape arbitrary sites or burn credits on other pages.
+const ALLOWED_SCRAPE_URLS = new Set(Object.values(LISTING_PAGES).flat());
+
+// Raw call to Firecrawl. Returns the fetch Response (not parsed) so the
+// /api/scrape proxy can stream the body straight through with ~zero CPU.
+function firecrawlRequest(url, key) {
+  return fetch('https://api.firecrawl.dev/v1/scrape', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
     body: JSON.stringify({ url, formats: ['markdown'], onlyMainContent: false }),
     signal: AbortSignal.timeout(60000),
   });
+}
+
+// Turn a Firecrawl HTTP failure into a short code + a plain-English message.
+// FATAL codes mean "every other page will fail the same way" — stop early.
+function classifyFirecrawlError(status) {
+  if (status === 401 || status === 403) return { code: 'BAD_KEY',    fatal: true,
+    message: 'The Firecrawl API key on the server is invalid or has been revoked.' };
+  if (status === 402)                   return { code: 'NO_CREDITS', fatal: true,
+    message: 'The Firecrawl account has run out of credits.' };
+  if (status === 429)                   return { code: 'RATE_LIMIT', fatal: false,
+    message: 'Firecrawl is rate-limiting requests — try again in a minute.' };
+  return { code: 'SCRAPE_FAILED', fatal: false, message: 'Firecrawl could not load this page (HTTP ' + status + ').' };
+}
+
+async function firecrawlScrape(url, key) {
+  const res = await firecrawlRequest(url, key);
   if (!res.ok) {
     const txt = await res.text().catch(() => '');
     throw new Error('Firecrawl scrape HTTP ' + res.status + ': ' + txt.slice(0,120));
@@ -501,11 +529,16 @@ const MONTHS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov
 async function scrapeAllBrands(key) {
   let allSkus = [], good = 0;
   for (const { brand, company } of BRANDS) {
-    let skus = [];
+    let skus = [], fatal = false;
     for (let attempt = 0; attempt < 2; attempt++) {
       try { skus = await fetchBrandPrices(brand, company, key); if (skus.length) break; }
-      catch (e) { if (attempt === 0) await new Promise(r => setTimeout(r, 2000)); }
+      catch (e) {
+        // Bad/revoked key or no credits: every brand will fail the same way — stop now.
+        if (/HTTP (401|402|403)\b/.test(e && e.message || '')) { fatal = true; console.log('scrapeAllBrands: stopping —', e.message); break; }
+        if (attempt === 0) await new Promise(r => setTimeout(r, 2000));
+      }
     }
+    if (fatal) break;
     if (skus.length) { allSkus.push(...skus); good++; }
     await new Promise(r => setTimeout(r, 500)); // gentle pacing for Firecrawl
   }
@@ -528,7 +561,7 @@ function buildSnapshot(allSkus) {
 
 async function dailyCapture(env) {
   if (!env || !env.LUGGAGE_HISTORY_KV) return;
-  const key = env && (env.FIRECRAWL_KEY || env.FIRECRAWL_API_KEY);
+  const key = getFirecrawlKey(env);
   if (!key) { console.log('dailyCapture: FIRECRAWL_KEY/FIRECRAWL_API_KEY secret not set — skipping'); return; }
   try {
     const { allSkus, good } = await scrapeAllBrands(key);
@@ -566,6 +599,68 @@ async function handleSaveHistory(request, env) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// SCRAPE PROXY — the browser's "Refresh Live Data" goes through here, so the
+// Firecrawl key stays a server-side secret and never appears in page source.
+//   POST /api/scrape  { url }   (url must be one of LISTING_PAGES)
+// On success the Firecrawl JSON is streamed through unchanged.
+// On failure returns { ok:false, code, fatal, error } with a friendly message.
+// ─────────────────────────────────────────────────────────────────────────────
+function getFirecrawlKey(env) {
+  return env && (env.FIRECRAWL_KEY || env.FIRECRAWL_API_KEY);
+}
+function scrapeError(code, message, status, fatal) {
+  return new Response(JSON.stringify({ ok: false, code, fatal: !!fatal, error: message }),
+    { status, headers: JSON_HEADERS });
+}
+async function handleScrape(request, env) {
+  let body;
+  try { body = await request.json(); } catch (e) { return scrapeError('BAD_REQUEST', 'Invalid JSON body', 400, false); }
+  const url = body && body.url;
+  if (!url || !ALLOWED_SCRAPE_URLS.has(url)) return scrapeError('BAD_REQUEST', 'URL is not one of the tracked listing pages', 400, false);
+
+  const key = getFirecrawlKey(env);
+  if (!key) return scrapeError('NO_KEY', 'No Firecrawl API key is set on the server.', 503, true);
+
+  let res;
+  try { res = await firecrawlRequest(url, key); }
+  catch (e) { return scrapeError('SCRAPE_FAILED', 'Could not reach Firecrawl (' + (e && e.message || 'network error') + ').', 502, false); }
+
+  if (!res.ok) {
+    const info = classifyFirecrawlError(res.status);
+    console.log('scrape proxy: Firecrawl HTTP', res.status, 'for', url);
+    return scrapeError(info.code, info.message, res.status === 429 ? 429 : 502, info.fatal);
+  }
+  return new Response(res.body, { status: 200, headers: JSON_HEADERS });
+}
+
+// GET /api/status — quick health check for the admin. Confirms whether a key is
+// set and whether Firecrawl accepts it (uses Firecrawl's credit-usage endpoint,
+// which costs no credits). Never returns the key itself.
+async function handleStatus(env) {
+  const key = getFirecrawlKey(env);
+  const out = { ok: true, historyStore: !!(env && env.LUGGAGE_HISTORY_KV), keyConfigured: !!key, keyValid: null, remainingCredits: null };
+  if (!key) { out.message = 'No Firecrawl key set. Add a FIRECRAWL_API_KEY secret to this Worker.'; return json(out); }
+  try {
+    const res = await fetch('https://api.firecrawl.dev/v1/team/credit-usage', {
+      headers: { 'Authorization': 'Bearer ' + key }, signal: AbortSignal.timeout(15000),
+    });
+    if (res.status === 401 || res.status === 403) {
+      out.keyValid = false;
+      out.message = 'Firecrawl rejected the key (invalid or revoked). Replace the FIRECRAWL_API_KEY secret.';
+    } else if (res.ok) {
+      out.keyValid = true;
+      const data = await res.json().catch(() => null);
+      const rc = data && data.data && data.data.remaining_credits;
+      if (typeof rc === 'number') out.remainingCredits = rc;
+      out.message = 'Firecrawl key is working.';
+    } else {
+      out.message = 'Could not verify the key right now (Firecrawl HTTP ' + res.status + ').';
+    }
+  } catch (e) { out.message = 'Could not reach Firecrawl to verify the key.'; }
+  return json(out);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // WORKER ENTRY POINTS
 // ─────────────────────────────────────────────────────────────────────────────
 export default {
@@ -585,10 +680,12 @@ export default {
 
     if (url.pathname === '/api/history' && request.method === 'GET')  return handleGetHistory(request, env);
     if (url.pathname === '/api/history' && request.method === 'POST') return handleSaveHistory(request, env);
+    if (url.pathname === '/api/scrape'  && request.method === 'POST') return handleScrape(request, env);
+    if (url.pathname === '/api/status'  && request.method === 'GET')  return handleStatus(env);
 
     // Manual trigger for the daily capture (handy for a first run / testing): POST /api/capture
     if (url.pathname === '/api/capture' && request.method === 'POST') {
-      const key = env && (env.FIRECRAWL_KEY || env.FIRECRAWL_API_KEY);
+      const key = getFirecrawlKey(env);
       if (!key) return jsonError('FIRECRAWL_KEY (or FIRECRAWL_API_KEY) secret not set', 503);
       try {
         const { allSkus, good } = await scrapeAllBrands(key);

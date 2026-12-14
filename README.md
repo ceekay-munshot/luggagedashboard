@@ -34,8 +34,8 @@ you don't have to re-scrape just to see the latest numbers — click Refresh for
 
 | Piece | File | Role |
 |---|---|---|
-| Front-end (single page) | `index.html` | All UI + charts. For a manual refresh, scrapes Amazon/Flipkart **client-side** via Firecrawl and computes stats in the browser. |
-| API / hosting / daily cron | `worker.js` | Cloudflare Worker. Serves the static site, provides `/api/history`, and runs a **daily scheduled scrape** (same scraping code, server-side) so price history builds automatically. |
+| Front-end (single page) | `index.html` | All UI + charts. For a manual refresh, asks the Worker's `/api/scrape` for each Amazon/Flipkart listing page and computes stats in the browser. **Holds no API key.** |
+| API / hosting / daily cron | `worker.js` | Cloudflare Worker. Serves the static site, provides `/api/history`, `/api/scrape` (Firecrawl proxy — adds the key server-side, only for the tracked listing pages), `/api/status` (key health check), and runs a **daily scheduled scrape** so price history builds automatically. |
 | Shared history store | Cloudflare **KV** (`LUGGAGE_HISTORY_KV`) | `history` = slim per-day snapshots (aggregates only, so a year fits); `current` = latest full snapshot (per-product detail). Shared across all viewers. |
 | Config | `wrangler.jsonc` | Worker + static-assets + KV binding + daily cron (`triggers.crons`). |
 
@@ -57,8 +57,33 @@ npm run dev        # wrangler dev — local preview at http://localhost:8787
 npm run deploy     # wrangler deploy — push to Cloudflare
 ```
 
-The Firecrawl API key for *manual* refreshes is embedded in `index.html` (client-side).
-The *daily cron* reads its key from a Worker secret (see below), not from the code.
+The Firecrawl API key lives **only** in a Worker secret (see below) — both the manual
+"Refresh Live Data" button and the daily cron use it. Never put the key in `index.html`:
+this repo and the page source are public, and an exposed key gets abused or revoked.
+For local `wrangler dev`, put `FIRECRAWL_API_KEY=...` in a `.dev.vars` file (git-ignored).
+
+---
+
+## Firecrawl key (required for live data)
+
+Live prices come from Firecrawl. The key is stored as a **Worker secret** — one key
+serves both the manual refresh and the daily cron:
+
+```bash
+npx wrangler secret put FIRECRAWL_API_KEY
+# paste the Firecrawl key when prompted
+```
+
+(Or Cloudflare dashboard → Workers & Pages → `luggagedashboard` → Settings →
+Variables and Secrets → add a **Secret** named `FIRECRAWL_API_KEY`.) The older name
+`FIRECRAWL_KEY` also works. Secrets take effect immediately — no redeploy needed.
+
+**Check it works:** open `https://<your-worker-url>/api/status`. You should see
+`"keyValid": true` and the remaining credits. If it says `keyValid: false`, the key was
+revoked or mistyped — create a new one at firecrawl.dev and replace the secret.
+
+If the key is missing or invalid, the dashboard now says so in plain English, stops
+immediately (instead of retrying all 10 brands), and keeps showing the last saved data.
 
 ---
 
@@ -69,15 +94,8 @@ The Worker runs a scheduled scrape every day at **02:30 UTC (08:00 IST)** — se
 a snapshot to the shared history, so the price/discount trend builds on its own with
 nobody clicking "Refresh".
 
-For the daily cron to run it needs the Firecrawl key as a **Worker secret** (one time):
-
-```bash
-npx wrangler secret put FIRECRAWL_KEY
-# paste the Firecrawl key when prompted
-```
-
-(Or add it in the Cloudflare dashboard → your Worker → Settings → Variables and Secrets.)
-Without the secret, the daily cron simply skips and the rest of the dashboard works normally.
+It uses the same `FIRECRAWL_API_KEY` Worker secret as above. Without a working key the
+daily cron skips (and stops early on a revoked key) and the rest of the dashboard works normally.
 
 - **Kick off the first capture now** (instead of waiting for tomorrow): `POST /api/capture`
   on the live site — e.g. `curl -X POST https://<your-worker-url>/api/capture`.
@@ -125,10 +143,10 @@ Margin Intelligence tab — changes save instantly. Bump `MARGIN_SEED_VERSION` i
   backfilled history from before that. Going forward, the **daily cron builds it
   automatically** (see above). A true pre-existing last-1-year history would need a
   historical price-data source (e.g. Keepa for Amazon); not currently integrated.
-- **Firecrawl key — manual refresh is still client-side.** The key in `index.html` is
-  visible in page source (used for the browser "Refresh" button). The daily cron uses a
-  Worker secret instead. Moving the manual path behind a Worker proxy too is a good
-  follow-up to fully remove the key from the page.
+- **Firecrawl key history.** Until Dec 2026 a key was embedded in `index.html`; since
+  this repo is public it was exposed and got revoked ("HTTP 401 Invalid token"). That
+  old key is dead. Manual refresh now goes through the Worker's `/api/scrape`, so no
+  key ever needs to be in the page again.
 - **Manual refresh is sequential** (10 brands × 2 pages) and takes a few minutes; the
   daily cron does the same server-side. Each full scrape spends ~20 Firecrawl credits.
 - Page-layout changes on Amazon/Flipkart can require the extractor to be updated.
