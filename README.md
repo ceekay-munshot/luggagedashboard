@@ -75,11 +75,13 @@ npx wrangler secret put FIRECRAWL_API_KEY
 ```
 
 (Or Cloudflare dashboard → Workers & Pages → `luggagedashboard` → Settings →
-Variables and Secrets → add a **Secret** named `FIRECRAWL_API_KEY`.) The older name
-`FIRECRAWL_KEY` also works. Secrets take effect immediately — no redeploy needed.
+Variables and Secrets → add a **Secret** named `FIRECRAWL_API_KEY`.) Secrets take effect
+immediately — no redeploy needed. The older name `FIRECRAWL_KEY` is still read, but only
+when `FIRECRAWL_API_KEY` is not set, so setting `FIRECRAWL_API_KEY` always replaces it. If an
+old `FIRECRAWL_KEY` secret exists, you can delete it to avoid confusion.
 
 **Check it works:** open `https://<your-worker-url>/api/status`. You should see
-`"keyValid": true` and the remaining credits. If it says `keyValid: false`, the key was
+`"keyValid": true`, `"keySecretName": "FIRECRAWL_API_KEY"` and the remaining credits. If it says `keyValid: false`, the key was
 revoked or mistyped — create a new one at firecrawl.dev and replace the secret.
 
 If the key is missing or invalid, the dashboard now says so in plain English, stops

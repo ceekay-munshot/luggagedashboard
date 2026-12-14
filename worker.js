@@ -19,8 +19,8 @@
 // The scraping library below is ported verbatim from index.html so the daily cron
 // produces exactly the same numbers as a manual refresh.
 //
-// The Firecrawl API key is read from the FIRECRAWL_KEY secret (or FIRECRAWL_API_KEY,
-// whichever is set). It is never hardcoded here or in index.html. If neither secret
+// The Firecrawl API key is read from the FIRECRAWL_API_KEY secret (or the older
+// FIRECRAWL_KEY name if that is the only one set). It is never hardcoded here or in index.html. If neither secret
 // is set, the daily cron skips and manual refresh shows a clear "no key" message
 // (the dashboard still shows the last saved data).
 
@@ -605,8 +605,16 @@ async function handleSaveHistory(request, env) {
 // On success the Firecrawl JSON is streamed through unchanged.
 // On failure returns { ok:false, code, fatal, error } with a friendly message.
 // ─────────────────────────────────────────────────────────────────────────────
+// FIRECRAWL_API_KEY (the documented name) wins over the older FIRECRAWL_KEY, so adding
+// a fresh FIRECRAWL_API_KEY replaces a stale legacy secret without having to delete it.
+function getFirecrawlKeySource(env) {
+  if (env && env.FIRECRAWL_API_KEY) return 'FIRECRAWL_API_KEY';
+  if (env && env.FIRECRAWL_KEY)     return 'FIRECRAWL_KEY';
+  return null;
+}
 function getFirecrawlKey(env) {
-  return env && (env.FIRECRAWL_KEY || env.FIRECRAWL_API_KEY);
+  const src = getFirecrawlKeySource(env);
+  return src ? env[src] : undefined;
 }
 function scrapeError(code, message, status, fatal) {
   return new Response(JSON.stringify({ ok: false, code, fatal: !!fatal, error: message }),
@@ -638,7 +646,8 @@ async function handleScrape(request, env) {
 // which costs no credits). Never returns the key itself.
 async function handleStatus(env) {
   const key = getFirecrawlKey(env);
-  const out = { ok: true, historyStore: !!(env && env.LUGGAGE_HISTORY_KV), keyConfigured: !!key, keyValid: null, remainingCredits: null };
+  const out = { ok: true, historyStore: !!(env && env.LUGGAGE_HISTORY_KV), keyConfigured: !!key,
+                keySecretName: getFirecrawlKeySource(env), keyValid: null, remainingCredits: null };
   if (!key) { out.message = 'No Firecrawl key set. Add a FIRECRAWL_API_KEY secret to this Worker.'; return json(out); }
   try {
     const res = await fetch('https://api.firecrawl.dev/v1/team/credit-usage', {
@@ -646,7 +655,7 @@ async function handleStatus(env) {
     });
     if (res.status === 401 || res.status === 403) {
       out.keyValid = false;
-      out.message = 'Firecrawl rejected the key (invalid or revoked). Replace the FIRECRAWL_API_KEY secret.';
+      out.message = 'Firecrawl rejected the key in the ' + out.keySecretName + ' secret (invalid or revoked). Set a new key as the FIRECRAWL_API_KEY secret.';
     } else if (res.ok) {
       out.keyValid = true;
       const data = await res.json().catch(() => null);
