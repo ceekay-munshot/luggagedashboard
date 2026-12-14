@@ -1,0 +1,5 @@
+# Local secrets for `wrangler dev` (e.g. FIRECRAWL_API_KEY) — never commit
+.dev.vars
+.env
+node_modules/
+.wrangler/
