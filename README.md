@@ -39,7 +39,10 @@ you don't have to re-scrape just to see the latest numbers — click Refresh for
 | Shared history store | Cloudflare **KV** (`LUGGAGE_HISTORY_KV`) | `history` = slim per-day snapshots (aggregates only, so a year fits); `current` = latest full snapshot (per-product detail). Shared across all viewers. |
 | Config | `wrangler.jsonc` | Worker + static-assets + KV binding + daily cron (`triggers.crons`). |
 
-Scraping engine: **Firecrawl** (`api.firecrawl.dev`). Amazon and Flipkart use different
+Scraping engine: **Firecrawl API v2** (`api.firecrawl.dev/v2`). Firecrawl's v1 API was
+shut down on 10 Dec 2026 (it answers HTTP 410). Pages are accepted from Firecrawl's cache
+only if under 1 hour old (`maxAge`), and flaky pages (Amazon often returns HTTP 500) are
+retried up to 3 times server-side. Amazon and Flipkart use different
 page layouts, so `index.html` has a dedicated extractor for each:
 - **Amazon** — anchors on the price block (`₹selling … M.R.P: ₹mrp`), takes the product
   name from the URL slug, matches the brand as a whole word, de-dupes by ASIN.

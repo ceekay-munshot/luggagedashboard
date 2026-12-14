@@ -144,7 +144,7 @@ function mkChart(id,cfg){ if(charts[id])try{charts[id].destroy();}catch(e){} con
 
 
 // ─────────────────────────────────────────────────────────────────────────────
-// PRICE FETCH — Firecrawl /v1/scrape on category/listing pages
+// PRICE FETCH — Firecrawl (v2, via the Worker's /api/scrape) on category/listing pages
 // We scrape LISTING pages (multiple products per page) so each price shown
 // on the page corresponds exactly to a real product — no guessing.
 // ─────────────────────────────────────────────────────────────────────────────
@@ -235,6 +235,7 @@ const FATAL_HELP = {
   NO_KEY:     'The live-price service (Firecrawl) key has not been set up on the server yet. An admin needs to add it.',
   NO_CREDITS: 'The live-price service (Firecrawl) account has run out of credits. An admin needs to top it up.',
   NO_SERVER:  'The live-data server could not be reached, so prices cannot be refreshed right now.',
+  API_RETIRED:'The live-price service (Firecrawl) has switched off the version of its service this dashboard uses. The dashboard code needs an update.',
 };
 
 // ── Parse SKUs from an AMAZON.IN listing page ──────────────────────────────
