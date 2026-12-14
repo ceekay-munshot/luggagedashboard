@@ -95,30 +95,40 @@ const ALLOWED_SCRAPE_URLS = new Set(Object.values(LISTING_PAGES).flat());
 // 7 of 10 Amazon pages failed on the first try, all succeeded within 3 tries).
 // So transient failures (5xx / 408 / 429 / network error) are retried up to
 // FIRECRAWL_ATTEMPTS times with a short pause. A timeout is not retried (it
-// already took a minute), and auth/credit errors (401/402/403) never are.
-const FIRECRAWL_ATTEMPTS = 3;
+// already took a long time), and auth/credit errors (401/402/403) never are.
+//
+// The whole retry loop is capped at FIRECRAWL_BUDGET_MS so it always finishes
+// before the browser gives up on /api/scrape (150 s in index.html): no new
+// attempt starts without at least 15 s left, and each attempt's timeout is
+// capped to the time remaining.
+const FIRECRAWL_ATTEMPTS  = 3;
+const FIRECRAWL_BUDGET_MS = 135000;
 const RETRYABLE_STATUS = new Set([408, 429, 500, 502, 503, 504]);
 async function firecrawlRequest(url, key) {
+  const deadline = Date.now() + FIRECRAWL_BUDGET_MS;
   let lastErr;
   for (let attempt = 1; attempt <= FIRECRAWL_ATTEMPTS; attempt++) {
-    let res;
+    let res = null;
     try {
       res = await fetch('https://api.firecrawl.dev/v1/scrape', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key },
         body: JSON.stringify({ url, formats: ['markdown'], onlyMainContent: false }),
-        signal: AbortSignal.timeout(60000),
+        signal: AbortSignal.timeout(Math.max(1000, Math.min(60000, deadline - Date.now()))),
       });
     } catch (e) {
       if (e && e.name === 'TimeoutError') throw e;
       lastErr = e;
-      if (attempt < FIRECRAWL_ATTEMPTS) { await new Promise(r => setTimeout(r, 1500 * attempt)); continue; }
-      throw e;
     }
-    if (res.ok || !RETRYABLE_STATUS.has(res.status) || attempt === FIRECRAWL_ATTEMPTS) return res;
-    try { await res.body?.cancel(); } catch (e) {}
-    console.log('firecrawl: HTTP', res.status, 'attempt', attempt, '— retrying', url);
-    await new Promise(r => setTimeout(r, (res.status === 429 ? 4000 : 1500) * attempt));
+    if (res && (res.ok || !RETRYABLE_STATUS.has(res.status))) return res;
+
+    const pause = (res && res.status === 429 ? 4000 : 1500) * attempt;
+    const outOfTries = attempt === FIRECRAWL_ATTEMPTS || deadline - Date.now() - pause < 15000;
+    if (outOfTries) { if (res) return res; throw lastErr || new Error('Firecrawl request failed'); }
+
+    if (res) { try { await res.body?.cancel(); } catch (e) {} }
+    console.log('firecrawl:', res ? 'HTTP ' + res.status : 'network error', 'attempt', attempt, '— retrying', url);
+    await new Promise(r => setTimeout(r, pause));
   }
   throw lastErr || new Error('Firecrawl request failed');
 }
