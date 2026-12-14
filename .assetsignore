@@ -1,0 +1,7 @@
+# Files in this folder that must NOT be served as public website files.
+# (wrangler.jsonc serves the whole repo folder as static assets.)
+.git
+.dev.vars
+.env
+.wrangler
+node_modules

@@ -6,7 +6,10 @@
   "assets": {
     "directory": "./",
     "binding": "ASSETS",
-    "not_found_handling": "single-page-application"
+    "not_found_handling": "single-page-application",
+    // Send /api/* to worker.js first. Without this, SPA mode serves index.html
+    // for a browser visit to e.g. /api/status instead of running the Worker.
+    "run_worker_first": ["/api/*"]
   },
   "kv_namespaces": [
     {

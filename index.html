@@ -211,7 +211,7 @@ async function firecrawlScrape(url) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url }),
-      signal: AbortSignal.timeout(75000),
+      signal: AbortSignal.timeout(150000), // the server retries flaky Amazon pages up to 3×
     });
   } catch (e) {
     throw scrapeErr(e && e.name === 'TimeoutError' ? 'Page took too long to load' : 'Network problem — could not reach the server', 'NETWORK', false);
